@@ -7,8 +7,8 @@
 	<!-- Primary Meta Tags -->
 	<title>Aunty Acid Comics - Daily Comic Strips | Free PWA Reader</title>
 	<meta name="title" content="Aunty Acid Comics - Daily Comic Strips | Free PWA Reader">
-	<meta name="description" content="Read Aunty Acid comic strips daily! Browse 10+ years of Ged Backland's hilarious comics. Save favorites, swipe navigation, works offline. Free progressive web app for iOS, Android & desktop.">
-	<meta name="keywords" content="Aunty Acid, comics, comic strips, Ged Backland, GoComics, daily comics, funny comics, humor, cartoon, PWA, progressive web app, comic reader, offline comics">
+	<meta name="description" content="Read Aunty Acid comic strips daily! Browse recent strips of Ged Backland's hilarious comics. Save favorites, swipe navigation, works offline. Free progressive web app for iOS, Android & desktop.">
+	<meta name="keywords" content="Aunty Acid, comics, comic strips, Ged Backland, ArcaMax, daily comics, funny comics, humor, cartoon, PWA, progressive web app, comic reader, offline comics">
 	<meta name="author" content="AuntyAcidApp">
 	<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
 	<meta name="googlebot" content="index, follow">
@@ -32,7 +32,7 @@
 	<meta property="og:url" content="https://auntyacidapp.pages.dev/">
 	<meta property="og:site_name" content="Aunty Acid Comics App">
 	<meta property="og:title" content="Aunty Acid Comics - Daily Comic Strips">
-	<meta property="og:description" content="Read Aunty Acid comic strips daily! Browse 10+ years of Ged Backland's hilarious comics. Save favorites, swipe navigation, works offline.">
+	<meta property="og:description" content="Read Aunty Acid comic strips daily! Browse Ged Backland's hilarious comics. Save favorites, swipe navigation, works offline.">
 	<meta property="og:image" content="https://auntyacidapp.pages.dev/android/android-launchericon-512-512.png">
 	<meta property="og:image:alt" content="Aunty Acid Comics App Logo">
 	<meta property="og:image:width" content="512">
@@ -43,14 +43,14 @@
 	<meta name="twitter:card" content="summary_large_image">
 	<meta name="twitter:url" content="https://auntyacidapp.pages.dev/">
 	<meta name="twitter:title" content="Aunty Acid Comics - Daily Comic Strips">
-	<meta name="twitter:description" content="Read Aunty Acid comic strips daily! Browse 10+ years of hilarious comics. Free PWA for all devices.">
+	<meta name="twitter:description" content="Read Aunty Acid comic strips daily! Browse hilarious daily comics. Free PWA for all devices.">
 	<meta name="twitter:image" content="https://auntyacidapp.pages.dev/android/android-launchericon-512-512.png">
 	<meta name="twitter:image:alt" content="Aunty Acid Comics App">
 	
 	<!-- Preconnect to external origins -->
-	<link rel="preconnect" href="https://assets.amuniversal.com" crossorigin>
-	<link rel="preconnect" href="https://featureassets.gocomics.com" crossorigin>
-	<link rel="dns-prefetch" href="https://www.gocomics.com">
+	<link rel="preconnect" href="https://auntyacid-corsproxy.garfieldapp.workers.dev" crossorigin>
+	<link rel="preconnect" href="https://resources.arcamax.com" crossorigin>
+	<link rel="dns-prefetch" href="https://www.arcamax.com">
 	
 	<!-- Icons and manifest -->
 	<link rel="apple-touch-icon" sizes="180x180" href="./ios/180.png">
@@ -78,7 +78,7 @@
 		"name": "Aunty Acid Comics",
 		"alternateName": "Aunty Acid PWA",
 		"url": "https://auntyacidapp.pages.dev/",
-		"description": "Browse daily Aunty Acid comic strips. Navigate through years of comics, save your favorites, and enjoy Ged Backland's hilarious character!",
+		"description": "Browse daily Aunty Acid comic strips. Navigate recent comics, save your favorites, and enjoy Ged Backland's hilarious character!",
 		"applicationCategory": "Entertainment",
 		"operatingSystem": "Any",
 		"browserRequirements": "Requires JavaScript",
@@ -97,8 +97,8 @@
 		},
 		"publisher": {
 			"@type": "Organization",
-			"name": "GoComics",
-			"url": "https://www.gocomics.com"
+			"name": "ArcaMax",
+			"url": "https://www.arcamax.com/thefunnies/auntyacid/"
 		},
 		"image": "https://auntyacidapp.pages.dev/android/android-launchericon-512-512.png",
 		"screenshot": "https://auntyacidapp.pages.dev/android/android-launchericon-512-512.png",
@@ -174,7 +174,7 @@
 				<line x1="3" y1="10" x2="21" y2="10"></line>
 			</svg>
 		</button>
-		<input id="DatePicker" type="date" min="2013-05-06" aria-label="Select comic date">
+		<input id="DatePicker" type="date" aria-label="Select comic date">
 		<button class="toolbar-button" id="Next" aria-label="Next comic" title="Next">
 			<svg class="toolbar-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 				<polyline points="9 18 15 12 9 6"></polyline>
@@ -271,12 +271,6 @@
 		</div>
 	</div>
 	
-	<!-- ArcaMax fallback notice banner -->
-	<div id="arcamaxFallbackNotice" class="arcamax-fallback-notice" role="alert">
-		<p>GoComics is temporarily unavailable. Comics are being loaded from <strong>ArcaMax.com</strong> as a backup source.</p>
-		<button id="arcamaxNoticeClose" class="arcamax-notice-close" aria-label="Close notice">&times;</button>
-	</div>
-	
 	<!-- Copyright Footer -->
 	<footer class="copyright-footer" role="contentinfo">
 		<p>
@@ -286,7 +280,7 @@
 					<span itemprop="name">Ged Backland</span>
 				</span>
 			</span> · 
-			Comics from <a href="https://www.gocomics.com/aunty-acid" target="_blank" rel="noopener noreferrer" itemprop="url">GoComics.com</a>
+			Comics from <a href="https://www.arcamax.com/thefunnies/auntyacid/" target="_blank" rel="noopener noreferrer" itemprop="url">ArcaMax.com</a>
 		</p>
 	</footer>
 	

@@ -37,8 +37,9 @@ let previousUrl = '';
 let comicLoadSequence = 0;
 let deferredPrompt = null;
 
-const START_DATE = new Date(2013, 4, 6);
-const GO_COMICS_BASE_URL = 'https://www.gocomics.com/aunty-acid';
+const ARCAMAX_BASE_URL = 'https://www.arcamax.com/thefunnies/auntyacid';
+const ARCAMAX_ARCHIVE_DAYS = 30;
+const MAX_ARCHIVE_STEPS = 40;
 // Dedicated Aunty Acid proxy (source in ./worker, deploy with `npx wrangler deploy`)
 const CORS_PROXY = 'https://auntyacid-corsproxy.garfieldapp.workers.dev/?';
 
@@ -51,7 +52,13 @@ const PREFETCH_RANDOM_QUEUE_SIZE = 3;
 const COMIC_CACHE_LIMIT = 500;
 const FRESH_COMIC_TTL = 60000;
 const comicCache = new Map();
+const articleIdsByDate = new Map();
+const missingArchiveDates = new Map();
 const inflightComics = new Map();
+const inflightArticles = new Map();
+let latestArchiveEntry = null;
+let earliestArchiveKey = null;
+let archiveWalkPromise = Promise.resolve();
 let preloadGeneration = 0;
 let preloadTimers = [];
 let randomQueue = [];
@@ -69,17 +76,21 @@ function getStoredJson(key, fallbackValue) {
 	}
 }
 
-function buildComicPageUrl(comicDate) {
-	return `${GO_COMICS_BASE_URL}/${comicDate}`;
+function buildComicPageUrl(target = 'latest') {
+	if (!target || target === 'latest') return `${ARCAMAX_BASE_URL}/`;
+	const normalized = String(target).trim().toLowerCase();
+	if (normalized === 'latest') return `${ARCAMAX_BASE_URL}/`;
+	if (!/^s-\d+$/.test(normalized)) throw new Error(`Invalid ArcaMax article target: ${target}`);
+	return `${ARCAMAX_BASE_URL}/${normalized}`;
 }
 
 function buildProxyUrl(url) {
 	return `${CORS_PROXY}${encodeURIComponent(url)}`;
 }
 
-async function fetchComicPageHtml(comicDate) {
-	const comicPageUrl = buildComicPageUrl(comicDate);
-	// GoComics does not allow cross-origin page fetches; always use the dedicated proxy.
+async function fetchComicPageHtml(target = 'latest') {
+	const comicPageUrl = buildComicPageUrl(target);
+	// ArcaMax does not allow cross-origin page fetches; always use the dedicated proxy.
 	const response = await fetch(buildProxyUrl(comicPageUrl), { signal: AbortSignal.timeout(PAGE_FETCH_TIMEOUT) });
 	if (!response.ok) {
 		throw Object.assign(new Error(`Proxy fetch failed (${response.status})`), { status: response.status });
@@ -121,22 +132,303 @@ function dateFromKey(key) {
 	return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day ? date : null;
 }
 
-function extractComicPageDate(text) {
-	const candidates = [];
-	for (const tag of text.match(/<(?:meta|link)\b[^>]*>/gi) || []) {
-		const isMeta = /(?:property|name)\s*=\s*(["'])og:url\1/i.test(tag);
-		const isCanonical = /\brel\s*=\s*(["'])canonical\1/i.test(tag);
-		if (!isMeta && !isCanonical) continue;
-		const attribute = isMeta ? /\bcontent\s*=\s*(["'])(.*?)\1/i : /\bhref\s*=\s*(["'])(.*?)\1/i;
-		const value = tag.match(attribute)?.[2];
-		if (isMeta) candidates.unshift(value);
-		else candidates.push(value);
+function dateKeyFromMdy(value) {
+	if (typeof value !== 'string') return null;
+	const match = value.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+	if (!match) return null;
+	const [, month, day, year] = match.map(Number);
+	const date = new Date(year, month - 1, day);
+	return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day ? dateKey(date) : null;
+}
+
+function daysBetween(olderKey, newerKey) {
+	const older = dateFromKey(olderKey);
+	const newer = dateFromKey(newerKey);
+	if (!older || !newer) return Infinity;
+	const olderUtc = Date.UTC(older.getFullYear(), older.getMonth(), older.getDate());
+	const newerUtc = Date.UTC(newer.getFullYear(), newer.getMonth(), newer.getDate());
+	return Math.round((newerUtc - olderUtc) / 86400000);
+}
+
+function getArchiveStartDate(now = new Date()) {
+	if (earliestArchiveKey) {
+		const exact = dateFromKey(earliestArchiveKey);
+		if (exact) return exact;
 	}
-	for (const url of candidates) {
-		const key = url?.match(/^https:\/\/(?:www\.)?gocomics\.com\/aunty-acid\/(\d{4}\/\d{2}\/\d{2})(?:[/?#]|$)/)?.[1];
-		if (dateFromKey(key)) return key;
+	const latestDate = (latestArchiveEntry && dateFromKey(latestArchiveEntry.comic.date)) || now;
+	let start = new Date(latestDate.getFullYear(), latestDate.getMonth(), latestDate.getDate() - (ARCAMAX_ARCHIVE_DAYS - 1));
+	for (const key of articleIdsByDate.keys()) {
+		const known = dateFromKey(key);
+		if (known && known < start) start = known;
 	}
-	return null;
+	return start;
+}
+
+function readTagAttribute(tag, attributeName) {
+	const pattern = new RegExp(`\\b${attributeName}\\s*=\\s*(["'])(.*?)\\1`, 'i');
+	return tag.match(pattern)?.[2] ?? null;
+}
+
+/**
+ * Extract Aunty Acid strip image, date, article ID and navigation links from ArcaMax HTML.
+ * Rejects unrelated "Other Comics You May Like" assets, non-Aunty-Acid features,
+ * and expired article IDs that silently serve the latest strip.
+ */
+function extractArcamaxComic(text, requestedTarget = 'latest') {
+	if (typeof text !== 'string') return null;
+	if (text.includes('404: Page Not Found') || />Page Not Found</i.test(text)) return null;
+
+	const figureMatch = text.match(/<figure\b[^>]*\bclass\s*=\s*(["'])[^"']*\bcomic\b[^"']*\1[^>]*>([\s\S]*?)<\/figure>/i);
+	if (!figureMatch) return null;
+
+	let imageUrl = null;
+	let stripDate = null;
+	for (const imgTag of figureMatch[2].match(/<img\b[^>]*>/gi) || []) {
+		const alt = readTagAttribute(imgTag, 'alt')?.trim() || '';
+		const altMdy = alt.match(/^Aunty\s+Acid\s+for\s+(\d{1,2}\/\d{1,2}\/\d{4})$/i)?.[1];
+		const parsedDate = dateKeyFromMdy(altMdy);
+		if (!parsedDate) continue;
+
+		for (const attr of ['data-zoom-image', 'src']) {
+			const rawUrl = readTagAttribute(imgTag, attr);
+			if (!rawUrl) continue;
+			const candidate = rawUrl.trim().replace(/&amp;/gi, '&');
+			try {
+				const parsed = new URL(candidate);
+				if (parsed.protocol === 'https:' &&
+					parsed.hostname === 'resources.arcamax.com' &&
+					parsed.pathname.startsWith('/newspics/')) {
+					imageUrl = candidate;
+					stripDate = parsedDate;
+					break;
+				}
+			} catch {
+				// Ignore malformed URLs and inspect remaining attributes.
+			}
+		}
+		if (imageUrl) break;
+	}
+
+	if (!imageUrl || !stripDate) return null;
+
+	const articleId = (
+		text.match(/\bdisqus_url\s*=\s*(["'])https?:\/\/[^"']*\/thefunnies\/auntyacid\/(s-\d+)\1/i)?.[2] ||
+		text.match(/thefunnies%2Fauntyacid%2F(s-\d+)/i)?.[1] ||
+		text.match(/<(?:meta|link)\b[^>]*(?:content|href)\s*=\s*(["'])https?:\/\/[^"']*\/thefunnies\/auntyacid\/(s-\d+)(?:[/?#"'])/i)?.[2] ||
+		null
+	)?.toLowerCase() || null;
+
+	if (!articleId) return null;
+
+	const normalizedTarget = String(requestedTarget || 'latest').trim().toLowerCase();
+	if (normalizedTarget !== 'latest' && articleId !== normalizedTarget) {
+		return { url: null, date: null, expired: true };
+	}
+
+	let prevArticleId = null;
+	let prevDate = null;
+	let nextArticleId = null;
+	let nextDate = null;
+
+	for (const tag of text.match(/<a\b[^>]*>/gi) || []) {
+		const classList = (readTagAttribute(tag, 'class') || '').trim().split(/\s+/);
+		if (!classList.includes('prev') && !classList.includes('next')) continue;
+		const href = readTagAttribute(tag, 'href') || '';
+		const navId = href.match(/\/thefunnies\/auntyacid\/(s-\d+)(?:[/?#]|$)/i)?.[1]?.toLowerCase();
+		if (!navId) continue;
+		const title = readTagAttribute(tag, 'title')?.trim() || '';
+		const navDate = dateKeyFromMdy(title.match(/^Aunty\s+Acid\s+for\s+(\d{1,2}\/\d{1,2}\/\d{4})$/i)?.[1]);
+		if (classList.includes('prev') && !prevArticleId) {
+			prevArticleId = navId;
+			prevDate = navDate;
+		}
+		if (classList.includes('next') && !nextArticleId) {
+			nextArticleId = navId;
+			nextDate = navDate;
+		}
+	}
+
+	return {
+		url: imageUrl,
+		date: stripDate,
+		articleId,
+		prevArticleId,
+		prevDate,
+		nextArticleId,
+		nextDate
+	};
+}
+
+function recordDateGap(olderKey, newerKey) {
+	const span = daysBetween(olderKey, newerKey);
+	if (!Number.isFinite(span) || span <= 1 || span > MAX_ARCHIVE_STEPS) return;
+	const older = dateFromKey(olderKey);
+	for (let offset = 1; offset < span; offset++) {
+		const gapDate = new Date(older.getFullYear(), older.getMonth(), older.getDate() + offset);
+		const gapKey = dateKey(gapDate);
+		if (!comicCache.has(gapKey)) {
+			missingArchiveDates.set(gapKey, { prevDate: olderKey, nextDate: newerKey });
+		}
+	}
+}
+
+function storeComicRecord(comic, isLatest = false) {
+	const todayKey = dateKey(new Date());
+	const expires = (isLatest || comic.date >= todayKey || !comic.nextArticleId)
+		? Date.now() + FRESH_COMIC_TTL
+		: Infinity;
+	missingArchiveDates.delete(comic.date);
+	comicCache.delete(comic.date);
+	comicCache.set(comic.date, { comic, expires });
+	while (comicCache.size > COMIC_CACHE_LIMIT) {
+		comicCache.delete(comicCache.keys().next().value);
+	}
+	articleIdsByDate.set(comic.date, comic.articleId);
+	if (comic.prevArticleId && comic.prevDate) {
+		articleIdsByDate.set(comic.prevDate, comic.prevArticleId);
+		recordDateGap(comic.prevDate, comic.date);
+	}
+	if (comic.nextArticleId && comic.nextDate) {
+		articleIdsByDate.set(comic.nextDate, comic.nextArticleId);
+		recordDateGap(comic.date, comic.nextDate);
+	}
+	if (isLatest) {
+		latestArchiveEntry = { comic, expires: Date.now() + FRESH_COMIC_TTL };
+	}
+	if (!comic.prevArticleId) {
+		earliestArchiveKey = comic.date;
+	} else if (earliestArchiveKey && comic.prevDate && comic.prevDate < earliestArchiveKey) {
+		earliestArchiveKey = null;
+	}
+}
+
+function fetchArcamaxArticle(target = 'latest') {
+	const normalizedTarget = !target || target === 'latest' ? 'latest' : String(target).trim().toLowerCase();
+	if (inflightArticles.has(normalizedTarget)) return inflightArticles.get(normalizedTarget);
+	const request = fetchComicPageHtml(normalizedTarget).then(({ text }) => {
+		const parsed = extractArcamaxComic(text, normalizedTarget);
+		if (!parsed) return { url: null, date: null };
+		if (parsed.expired) return parsed;
+		storeComicRecord(parsed, normalizedTarget === 'latest');
+		return parsed;
+	}).finally(() => inflightArticles.delete(normalizedTarget));
+	inflightArticles.set(normalizedTarget, request);
+	return request;
+}
+
+function ensureLatestComic() {
+	if (latestArchiveEntry && Date.now() < latestArchiveEntry.expires) {
+		return Promise.resolve(latestArchiveEntry.comic);
+	}
+	latestArchiveEntry = null;
+	return fetchArcamaxArticle('latest');
+}
+
+async function resolveComicByDate(key) {
+	if (missingArchiveDates.has(key)) {
+		const gap = missingArchiveDates.get(key);
+		return {
+			url: null,
+			date: key,
+			unavailable: true,
+			prevAvailableDate: gap.prevDate,
+			nextAvailableDate: gap.nextDate
+		};
+	}
+
+	const todayKey = dateKey(new Date());
+	if (key < todayKey && articleIdsByDate.has(key)) {
+		const knownId = articleIdsByDate.get(key);
+		const direct = await fetchArcamaxArticle(knownId);
+		if (direct.url) return direct;
+		if (direct.expired) articleIdsByDate.delete(key);
+	}
+
+	const latest = await ensureLatestComic();
+	if (!latest.url || !latest.date) return { url: null, date: key };
+	if (key >= latest.date) return latest;
+
+	if ((earliestArchiveKey && key < earliestArchiveKey) || daysBetween(key, latest.date) >= MAX_ARCHIVE_STEPS) {
+		return { url: null, date: key, unavailable: true, earliestDate: earliestArchiveKey };
+	}
+
+	if (missingArchiveDates.has(key)) {
+		const gap = missingArchiveDates.get(key);
+		return {
+			url: null,
+			date: key,
+			unavailable: true,
+			prevAvailableDate: gap.prevDate,
+			nextAvailableDate: gap.nextDate
+		};
+	}
+
+	if (articleIdsByDate.has(key)) {
+		const direct = await fetchArcamaxArticle(articleIdsByDate.get(key));
+		if (direct.url) return direct;
+		if (direct.expired) articleIdsByDate.delete(key);
+	}
+
+	const walk = archiveWalkPromise.then(async () => {
+		const cachedNow = comicCache.get(key);
+		if (cachedNow && Date.now() < cachedNow.expires) return cachedNow.comic;
+		if (missingArchiveDates.has(key)) {
+			const gap = missingArchiveDates.get(key);
+			return {
+				url: null,
+				date: key,
+				unavailable: true,
+				prevAvailableDate: gap.prevDate,
+				nextAvailableDate: gap.nextDate
+			};
+		}
+		if (earliestArchiveKey && key < earliestArchiveKey) {
+			return { url: null, date: key, unavailable: true, earliestDate: earliestArchiveKey };
+		}
+		if (articleIdsByDate.has(key)) {
+			const direct = await fetchArcamaxArticle(articleIdsByDate.get(key));
+			if (direct.url) return direct;
+			if (direct.expired) articleIdsByDate.delete(key);
+		}
+
+		let cursor = latest;
+		for (const { comic: entry } of comicCache.values()) {
+			if (entry.date > key && entry.date < cursor.date && entry.prevArticleId) {
+				cursor = entry;
+			}
+		}
+
+		const visited = new Set([cursor.articleId]);
+		for (let step = 0; step < MAX_ARCHIVE_STEPS && cursor.prevArticleId; step++) {
+			const nextId = cursor.prevArticleId;
+			if (visited.has(nextId)) break;
+			visited.add(nextId);
+			const prevComic = await fetchArcamaxArticle(nextId);
+			if (!prevComic.url || !prevComic.date) {
+				if (prevComic.expired) {
+					earliestArchiveKey = cursor.date;
+					return { url: null, date: key, unavailable: true, earliestDate: cursor.date };
+				}
+				return { url: null, date: key };
+			}
+			recordDateGap(prevComic.date, cursor.date);
+			if (prevComic.date === key) return prevComic;
+			if (prevComic.date < key) {
+				return {
+					url: null,
+					date: key,
+					unavailable: true,
+					prevAvailableDate: prevComic.date,
+					nextAvailableDate: cursor.date
+				};
+			}
+			cursor = prevComic;
+		}
+
+		return { url: null, date: key, unavailable: true, earliestDate: earliestArchiveKey || cursor.date };
+	});
+	archiveWalkPromise = walk.catch(() => {});
+	return walk;
 }
 
 function getComic(key) {
@@ -144,17 +436,7 @@ function getComic(key) {
 	if (cached && Date.now() < cached.expires) return Promise.resolve(cached.comic);
 	comicCache.delete(key);
 	if (inflightComics.has(key)) return inflightComics.get(key);
-	const lookup = fetchComicPageHtml(key).then(({ text }) => {
-		const comic = { url: extractComicImageUrl(text), date: extractComicPageDate(text) || key };
-		if (comic.url) {
-			// Redirected days are never cached under the requested date.
-			const expires = comic.date >= dateKey(new Date()) ? Date.now() + FRESH_COMIC_TTL : Infinity;
-			comicCache.delete(comic.date);
-			comicCache.set(comic.date, { comic, expires });
-			while (comicCache.size > COMIC_CACHE_LIMIT) comicCache.delete(comicCache.keys().next().value);
-		}
-		return comic;
-	}).finally(() => inflightComics.delete(key));
+	const lookup = resolveComicByDate(key).finally(() => inflightComics.delete(key));
 	inflightComics.set(key, lookup);
 	return lookup;
 }
@@ -191,15 +473,21 @@ function warmComicImage(url) {
 
 function pickRandomDate(excluded = new Set()) {
 	const today = dateKey(new Date());
+	const archiveStart = getArchiveStartDate();
 	if ($('showfavs').checked) {
-		const pool = getFavs().filter(key => dateFromKey(key) && key >= dateKey(START_DATE) && key <= today && !excluded.has(key));
+		const pool = getFavs().filter(key => dateFromKey(key) && key <= today && !excluded.has(key));
 		return pool.length ? dateFromKey(pool[Math.floor(Math.random() * pool.length)]) : null;
 	}
-	for (let attempt = 0; attempt < 20; attempt++) {
-		const date = new Date(START_DATE.getTime() + Math.random() * (Date.now() - START_DATE.getTime()));
-		if (!excluded.has(dateKey(date))) return dateFromKey(dateKey(date));
+	const end = (latestArchiveEntry && dateFromKey(latestArchiveEntry.comic.date)) || new Date();
+	const endMidnight = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+	const totalDays = Math.max(1, Math.round((endMidnight.getTime() - archiveStart.getTime()) / 86400000) + 1);
+	const candidates = [];
+	for (let offset = 0; offset < totalDays; offset++) {
+		const candidate = new Date(archiveStart.getFullYear(), archiveStart.getMonth(), archiveStart.getDate() + offset);
+		const key = dateKey(candidate);
+		if (!excluded.has(key) && !missingArchiveDates.has(key)) candidates.push(candidate);
 	}
-	return null;
+	return candidates.length ? candidates[Math.floor(Math.random() * candidates.length)] : null;
 }
 
 function preloadAdjacentComics(currentDate) {
@@ -207,11 +495,13 @@ function preloadAdjacentComics(currentDate) {
 	const generation = preloadGeneration;
 	const context = prefetchContext();
 	const currentKey = dateKey(currentDate);
+	const archiveStartKey = dateKey(getArchiveStartDate());
+	const todayKey = dateKey(new Date());
 	const stillCurrent = () => generation === preloadGeneration && context === prefetchContext() && shouldPrefetch();
 	const tasks = [];
 
 	if (randomBrowsing) {
-		randomQueue = randomQueue.filter(item => item.context === context && item.date !== currentKey);
+		randomQueue = randomQueue.filter(item => item.context === context && item.date !== currentKey && !missingArchiveDates.has(item.date));
 		const excluded = new Set([currentKey, ...randomQueue.map(item => item.date)]);
 		for (let index = randomQueue.length; index < PREFETCH_RANDOM_QUEUE_SIZE; index++) {
 			const candidate = pickRandomDate(excluded);
@@ -220,18 +510,34 @@ function preloadAdjacentComics(currentDate) {
 			excluded.add(key);
 			tasks.push({ key, random: true });
 		}
-	} else {
-		const favorites = $('showfavs').checked ? [...getFavs()].filter(key => dateFromKey(key)).sort() : null;
-		const previous = favorites?.filter(key => key < currentKey).reverse();
-		const next = favorites?.filter(key => key > currentKey);
+	} else if ($('showfavs').checked) {
+		const favorites = [...getFavs()].filter(key => dateFromKey(key)).sort();
+		const previous = favorites.filter(key => key < currentKey).reverse();
+		const next = favorites.filter(key => key > currentKey);
 		for (let offset = 1; offset <= PREFETCH_ADJACENT_DAYS; offset++) {
-			for (const direction of [-1, 1]) {
-				const date = new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate() + direction * offset);
-				const key = favorites ? (direction < 0 ? previous[offset - 1] : next[offset - 1]) : dateKey(date);
-				if (key && key >= dateKey(START_DATE) && key <= dateKey(new Date())) {
-					tasks.push({ key, next: !favorites && direction === 1 && offset === 1 });
-				}
+			if (previous[offset - 1] && previous[offset - 1] <= todayKey) {
+				tasks.push({ key: previous[offset - 1], next: false });
 			}
+			if (next[offset - 1] && next[offset - 1] <= todayKey) {
+				tasks.push({ key: next[offset - 1], next: false });
+			}
+		}
+	} else {
+		const backwardKeys = [];
+		for (let step = 1; step <= MAX_ARCHIVE_STEPS && backwardKeys.length < PREFETCH_ADJACENT_DAYS; step++) {
+			const key = dateKey(new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate() - step));
+			if (key < archiveStartKey) break;
+			if (!missingArchiveDates.has(key)) backwardKeys.push(key);
+		}
+		const forwardKeys = [];
+		for (let step = 1; step <= MAX_ARCHIVE_STEPS && forwardKeys.length < PREFETCH_ADJACENT_DAYS; step++) {
+			const key = dateKey(new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate() + step));
+			if (key > todayKey) break;
+			if (!missingArchiveDates.has(key)) forwardKeys.push({ key, isImmediateNext: step === 1 });
+		}
+		for (let index = 0; index < PREFETCH_ADJACENT_DAYS; index++) {
+			if (backwardKeys[index]) tasks.push({ key: backwardKeys[index], next: false });
+			if (forwardKeys[index]) tasks.push({ key: forwardKeys[index].key, next: forwardKeys[index].isImmediateNext });
 		}
 	}
 
@@ -255,68 +561,6 @@ function preloadAdjacentComics(currentDate) {
 			});
 		}, index * PREFETCH_STAGGER_MS));
 	});
-}
-
-/**
- * Extract comic image URL from GoComics HTML
- * @param {string} text - HTML content
- * @returns {string|null} Image URL or null
- */
-function extractComicImageUrl(text) {
-	if (typeof text !== 'string') return null;
-	// Generic CDN matches can be site-wide recommendations, not the requested strip.
-	for (const tag of text.match(/<meta\b[^>]*>/gi) || []) {
-		if (!/(?:property|name)\s*=\s*(["'])og:image\1/i.test(tag)) continue;
-		const content = tag.match(/\bcontent\s*=\s*(["'])(.*?)\1/i);
-		if (!content) continue;
-		const url = content[2].trim().replace(/&amp;/gi, '&');
-		try {
-			const parsed = new URL(url);
-			if (parsed.protocol === 'https:' &&
-				['featureassets.gocomics.com', 'assets.amuniversal.com'].includes(parsed.hostname)) {
-				return url;
-			}
-		} catch {
-			// Ignore malformed metadata and try the next og:image tag.
-		}
-	}
-	return null;
-}
-
-// ArcaMax fallback — dynamically imports comicExtractor.js when GoComics is down
-let _arcamaxModule = null;
-let _usingArcamaxFallback = false;
-
-async function fetchFromArcamax(requestedDate) {
-	if (!_arcamaxModule) {
-		_arcamaxModule = await import('./comicExtractor.js');
-	}
-	const result = await _arcamaxModule.getAuthenticatedComic('latest');
-	const stripDate = result.stripDate;
-	if (result.success && result.imageUrl && stripDate &&
-		stripDate.getFullYear() === requestedDate.getFullYear() &&
-		stripDate.getMonth() === requestedDate.getMonth() &&
-		stripDate.getDate() === requestedDate.getDate()) {
-		return result.imageUrl;
-	}
-	return null;
-}
-
-function showArcamaxFallbackNotice() {
-	if (_usingArcamaxFallback) return; // already showing
-	_usingArcamaxFallback = true;
-	const banner = $('arcamaxFallbackNotice');
-	if (banner) {
-		banner.classList.add('visible');
-	}
-}
-
-function hideArcamaxFallbackNotice() {
-	_usingArcamaxFallback = false;
-	const banner = $('arcamaxFallbackNotice');
-	if (banner) {
-		banner.classList.remove('visible');
-	}
 }
 
 // Helper functions
@@ -957,6 +1201,20 @@ async function handleInstall() {
 	hideInstallButton();
 }
 
+function shareFileDetails(mimeType) {
+	const normalized = (mimeType || '').toLowerCase().split(';')[0].trim();
+	const extensions = {
+		'image/gif': 'gif',
+		'image/png': 'png',
+		'image/webp': 'webp',
+		'image/avif': 'avif',
+		'image/jpeg': 'jpg'
+	};
+	const ext = extensions[normalized] || 'gif';
+	const type = extensions[normalized] ? normalized : 'image/gif';
+	return { filename: `auntyacid.${ext}`, type };
+}
+
 // Share functionality
 async function Share() {
 	if (!navigator.share) {
@@ -971,7 +1229,8 @@ async function Share() {
 	
 	try {
 		const blob = await fetchShareImageBlob(pictureUrl);
-		const file = new File([blob], 'auntyacid.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+		const { filename, type } = shareFileDetails(blob.type);
+		const file = new File([blob], filename, { type, lastModified: Date.now() });
 
 		if (navigator.canShare?.({ files: [file] })) {
 			await navigator.share({
@@ -1080,9 +1339,9 @@ function NextClick() {
 
 function FirstClick() {
 	const favs = getFavs();
-	currentselectedDate = $('showfavs').checked 
-		? new Date(favs[0]) 
-		: new Date(Date.UTC(2013, 4, 6, 12));
+	currentselectedDate = $('showfavs').checked && favs.length
+		? new Date(favs[0])
+		: getArchiveStartDate();
 	CompareDates();
 	showComic('morph'); // Blur morph animation
 }
@@ -1118,6 +1377,11 @@ function DateChange() {
 		showNotification('Please select a valid comic date.');
 		return;
 	}
+	const archiveStart = getArchiveStartDate();
+	archiveStart.setHours(0, 0, 0, 0);
+	if (!$('showfavs').checked && date < archiveStart) {
+		showNotification(`ArcaMax only keeps recent comics (from ${dateKey(archiveStart).replaceAll('/', '-')}).`);
+	}
 	currentselectedDate = date;
 	CompareDates();
 	showComic('morph'); // Blur morph animation
@@ -1129,7 +1393,6 @@ function showComic(direction = null, randomMode = false) {
 	cancelPreloads();
 	randomBrowsing = randomMode;
 	const sequence = ++comicLoadSequence;
-	const requestedDate = new Date(currentselectedDate);
 	formatDate(currentselectedDate);
 	formattedDate = `${year}-${month}-${day}`;
 	formattedComicDate = `${year}/${month}/${day}`;
@@ -1139,38 +1402,47 @@ function showComic(direction = null, randomMode = false) {
 	localStorage.setItem('lastcomic', currentselectedDate);
 	
 	getComic(requestedYmd)
-		.then(comic => {
+		.then(async comic => {
 			if (sequence !== comicLoadSequence) return null;
-			const imageUrl = comic.url;
-			
-			if (!imageUrl) {
-				// GoComics returned a page but no image — try ArcaMax fallback
-				return fetchFromArcamax(requestedDate).then(arcamaxUrl => {
+			let resolved = comic;
+
+			if (!resolved.url && !$('showfavs').checked && resolved.unavailable) {
+				let fallbackKey = null;
+				if (resolved.earliestDate && requestedYmd < resolved.earliestDate) {
+					fallbackKey = resolved.earliestDate;
+				} else if (direction === 'previous' && resolved.prevAvailableDate) {
+					fallbackKey = resolved.prevAvailableDate;
+				} else if (direction === 'next' && resolved.nextAvailableDate) {
+					fallbackKey = resolved.nextAvailableDate;
+				} else if (randomMode && (resolved.prevAvailableDate || resolved.nextAvailableDate)) {
+					fallbackKey = resolved.prevAvailableDate || resolved.nextAvailableDate;
+				}
+				if (fallbackKey) {
+					const fallbackComic = await getComic(fallbackKey);
 					if (sequence !== comicLoadSequence) return null;
-					if (arcamaxUrl) {
-						showArcamaxFallbackNotice();
-						return arcamaxUrl;
-					}
-					showComicLoadFailure(requestedYmd);
-					return null;
-				});
+					if (fallbackComic?.url) resolved = fallbackComic;
+				}
 			}
-			
-			if (comic.date !== requestedYmd) {
-				const actualDate = dateFromKey(comic.date);
-				if (!actualDate || actualDate < START_DATE || comic.date > dateKey(new Date()) || $('showfavs').checked) {
-					throw new Error('GoComics returned a different comic date');
+
+			if (!resolved.url) {
+				showComicLoadFailure(requestedYmd, resolved.unavailable);
+				return null;
+			}
+
+			if (resolved.date !== requestedYmd) {
+				const actualDate = dateFromKey(resolved.date);
+				if (!actualDate || resolved.date > dateKey(new Date()) || $('showfavs').checked) {
+					showComicLoadFailure(requestedYmd, true);
+					return null;
 				}
 				currentselectedDate = actualDate;
 				formatDate(actualDate);
-				formattedComicDate = comic.date;
-				formattedDate = comic.date.replaceAll('/', '-');
+				formattedComicDate = resolved.date;
+				formattedDate = resolved.date.replaceAll('/', '-');
 				$('DatePicker').value = formattedDate;
 				localStorage.setItem('lastcomic', actualDate);
 			}
-			// GoComics worked — hide any previous fallback notice
-			hideArcamaxFallbackNotice();
-			return imageUrl;
+			return resolved.url;
 		})
 		.then(imageUrl => {
 			if (sequence !== comicLoadSequence) return;
@@ -1295,55 +1567,31 @@ function showComic(direction = null, randomMode = false) {
 		})
 		.catch(error => {
 			if (sequence !== comicLoadSequence) return;
-			console.warn('GoComics fetch failed, trying ArcaMax fallback...', requestedYmd, error);
-			// GoComics completely failed — try ArcaMax as backup source
-			fetchFromArcamax(requestedDate).then(arcamaxUrl => {
-				if (sequence !== comicLoadSequence) return;
-				if (arcamaxUrl) {
-					showArcamaxFallbackNotice();
-					pictureUrl = arcamaxUrl;
-					const comicImg = $('comic');
-					comicImg.src = pictureUrl;
-					previousUrl = pictureUrl;
-					
-					const favs = getFavs();
-					updateFavIcon(favs.includes(formattedComicDate));
-					CompareDates();
-					
-					const comicElement = $('comic');
-					if (comicElement.complete) {
-						setTimeout(clampToolbarInView, 50);
-					} else {
-						comicElement.addEventListener('load', () => {
-							setTimeout(clampToolbarInView, 50);
-						}, { once: true });
-					}
-				} else {
-					showComicLoadFailure(requestedYmd);
-				}
-			}).catch(fallbackError => {
-				if (sequence !== comicLoadSequence) return;
-				console.warn('ArcaMax fallback failed', requestedYmd, fallbackError);
-				showComicLoadFailure(requestedYmd);
-			});
+			console.warn('Comic fetch failed', requestedYmd, error);
+			showComicLoadFailure(requestedYmd);
 		});
 }
 
-function showComicLoadFailure(requestedYmd) {
+function showComicLoadFailure(requestedYmd, unavailable = false) {
 	pictureUrl = previousUrl = '';
 	$('comic').removeAttribute('src');
-	hideArcamaxFallbackNotice();
-	showNotification(`Could not load the comic for ${requestedYmd}. Please try again.`);
+	updateFavIcon(getFavs().includes(requestedYmd));
+	CompareDates();
+	showNotification(unavailable
+		? `Comic for ${requestedYmd} is unavailable. ArcaMax only keeps recent comics.`
+		: `Could not load the comic for ${requestedYmd}. Please try again.`);
 }
 
 // Date comparison and button state management
 function CompareDates() {
 	const favs = getFavs();
 	const showFavsChecked = $('showfavs').checked;
+	const archiveStart = getArchiveStartDate();
+	archiveStart.setHours(0, 0, 0, 0);
 	let startDate, endDate;
 	
 	$('DatePicker').disabled = showFavsChecked;
-	startDate = showFavsChecked && favs.length ? new Date(favs[0]) : new Date('2013/05/06');
+	startDate = showFavsChecked && favs.length ? new Date(favs[0]) : archiveStart;
 	
 	startDate.setHours(0, 0, 0, 0);
 	currentselectedDate.setHours(0, 0, 0, 0);
@@ -1360,6 +1608,11 @@ function CompareDates() {
 	
 	endDate = showFavsChecked && favs.length ? new Date(favs[favs.length - 1]) : new Date();
 	endDate.setHours(0, 0, 0, 0);
+
+	if (!showFavsChecked) {
+		$('DatePicker')?.setAttribute?.('min', dateKey(archiveStart).replaceAll('/', '-'));
+		$('DatePicker')?.setAttribute?.('max', dateKey(endDate).replaceAll('/', '-'));
+	}
 	
 	const isAtEnd = currentselectedDate.getTime() >= endDate.getTime();
 	$('Next').disabled = isAtEnd;
@@ -1416,7 +1669,12 @@ function initApp() {
 	$('DatePicker').setAttribute('max', `${year}-${month}-${day}`);
 	
 	if ($('lastdate').checked && localStorage.getItem('lastcomic')) {
-		currentselectedDate = new Date(localStorage.getItem('lastcomic'));
+		const savedDate = new Date(localStorage.getItem('lastcomic'));
+		const archiveStart = getArchiveStartDate();
+		archiveStart.setHours(0, 0, 0, 0);
+		if (!isNaN(savedDate) && (showFavsChecked || savedDate >= archiveStart)) {
+			currentselectedDate = savedDate;
+		}
 	}
 	
 	// Handle URL parameters
@@ -1525,9 +1783,6 @@ document.addEventListener('DOMContentLoaded', () => {
 	
 	// Notification close
 	document.querySelector('.notification-close')?.addEventListener('click', hideNotification);
-	
-	// ArcaMax fallback notice close
-	$('arcamaxNoticeClose')?.addEventListener('click', hideArcamaxFallbackNotice);
 	
 	// Install button
 	$('installBtn')?.addEventListener('click', handleInstall);

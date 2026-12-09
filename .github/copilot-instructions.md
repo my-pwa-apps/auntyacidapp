@@ -1,28 +1,29 @@
 # Aunty Acid PWA - AI Coding Instructions
 
 ## Project Overview
-A Progressive Web App for browsing Aunty Acid comic strips from GoComics. Part of a family of comic apps (shares patterns with GarfieldApp, DirkJanApp).
+A Progressive Web App for browsing Aunty Acid comic strips from ArcaMax. Part of a family of comic apps (shares patterns with GarfieldApp, DirkJanApp).
 
 ## Architecture
 
 ### Core Files (in repository root)
 - `index.html` - Single-page app with toolbar, settings panel, notification toast
-- `app.js` - All application logic (~1150 lines): navigation, favorites, sharing, swipe, draggable toolbar
-- `main.css` - Pink/purple themed styles with CSS custom properties (~820 lines)
-- `sw.js` - Service worker with stale-while-revalidate caching + navigation fallback
+- `app.js` - All application logic: ArcaMax archive lookup & caching, navigation, favorites, sharing, swipe, draggable toolbar, responsive sizing
+- `main.css` - Pink/purple themed styles with CSS custom properties (~780 lines)
+- `sw.js` - Service worker with precaching + runtime caching strategies
 - `manifest.webmanifest` - PWA manifest (uses relative paths `./` for cross-platform compatibility)
 - `worker/` - Dedicated Cloudflare Worker CORS proxy (`auntyacid-corsproxy`); origin + host allowlists live in `worker/index.js`
 
 ### Comic Data Flow
-1. User navigates (buttons/swipe/date picker)
-2. `showComic(direction)` fetches GoComics page via CORS proxy
-3. `extractComicImageUrl()` extracts image using regex patterns (featureassets.gocomics.com or assets.amuniversal.com)
+1. User navigates (buttons/swipe/date picker) within ArcaMax's ~30-day rolling archive
+2. `showComic(direction)` resolves the date via `getComic()`, fetching ArcaMax pages via CORS proxy and walking `prev` article links as needed
+3. `extractArcamaxComic()` extracts the verified `<figure class="comic">` Aunty Acid strip image (`resources.arcamax.com/newspics/...`), date, article ID, and `prev`/`next` article IDs
 4. Comic displayed with animations: `'next'`/`'previous'` (throw-out), `'morph'` (blur), or `null` (instant)
-5. Adjacent comics preloaded via `preloadAdjacentComics()`
+5. Adjacent or random comics preloaded via `preloadAdjacentComics()`
 
 ### Key Constants
 ```javascript
-const START_DATE = new Date('2013-05-06');  // First Aunty Acid comic
+const ARCAMAX_BASE_URL = 'https://www.arcamax.com/thefunnies/auntyacid';
+const ARCAMAX_ARCHIVE_DAYS = 30;  // Rolling ArcaMax archive window
 const CORS_PROXY = 'https://auntyacid-corsproxy.garfieldapp.workers.dev/?';  // Dedicated worker, source in worker/
 ```
 
